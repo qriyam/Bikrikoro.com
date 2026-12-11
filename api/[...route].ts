@@ -42,6 +42,7 @@ import mobileCatalog from '../server/api/mobile-catalog.js'
 import mobileFavorites from '../server/api/mobile-favorites.js'
 import mobilePayment from '../server/api/mobile-payment.js'
 import mobileSeller from '../server/api/mobile-seller.js'
+import mobileV1 from '../server/api/mobile-v1.js'
 
 type ApiHandler = (req: VercelRequest, res: VercelResponse) => unknown | Promise<unknown>
 
@@ -135,6 +136,10 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   if (req.method === 'OPTIONS') {
     res.status(204).end()
     return
+  }
+  // Android app API: /api/v1/* is handled by one adapter (server/api/mobile-v1.ts).
+  if (routeCandidates(req).some((candidate) => candidate === 'v1' || candidate.startsWith('v1/'))) {
+    return mobileV1(req, res)
   }
   const name = routeName(req)
   const target = HANDLERS[name]
