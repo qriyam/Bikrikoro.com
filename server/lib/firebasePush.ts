@@ -51,10 +51,21 @@ export function isInvalidTokenCode(code?: string) {
   return code === 'messaging/registration-token-not-registered' || code === 'messaging/invalid-registration-token'
 }
 
+/** Order id from links like /orders/{uuid}, so the Android app can open that order directly. */
+function orderIdFromLink(link: string) {
+  return link.match(/\/orders\/([0-9a-f-]{36})/i)?.[1] ?? ''
+}
+
+/**
+ * Sends to web browsers AND the Android app (tokens saved with platform ANDROID).
+ * Android: high priority, the app's notification channel ("orders" or "promo") and status-bar icon.
+ */
 export async function sendWebPushBatch(app: FirebaseApp, tokens: string[], message: WebPushMessage) {
   const { getMessaging } = await import('firebase-admin/messaging')
   const assets = getPublicPushAssets()
   const absoluteLink = absolutePushLink(message.link, assets.siteUrl)
+  const orderId = orderIdFromLink(message.link)
+  const channelId = message.data?.campaignId ? 'promo' : 'orders'
   return getMessaging(app).sendEachForMulticast({
     tokens,
     notification: {
@@ -65,7 +76,12 @@ export async function sendWebPushBatch(app: FirebaseApp, tokens: string[], messa
       title: message.title,
       body: message.body,
       link: message.link,
+      ...(orderId ? { orderId, type: 'order' } : {}),
       ...message.data,
+    },
+    android: {
+      priority: 'high',
+      notification: { channelId, icon: 'ic_stat_notify', color: '#017C50' },
     },
     webpush: {
       notification: {

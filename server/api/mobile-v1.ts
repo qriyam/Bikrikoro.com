@@ -17,7 +17,13 @@ import { ensureFirebaseProfile, getFirebaseApp, getServiceSupabase, getVerifiedF
 type Row = Record<string, any>
 type Ctx = { req: VercelRequest; res: VercelResponse; parts: string[]; method: string }
 class HttpError extends Error {
-  constructor(public status: number, public code: string, message: string) { super(message) }
+  status: number
+  code: string
+  constructor(status: number, code: string, message: string) {
+    super(message)
+    this.status = status
+    this.code = code
+  }
 }
 
 const PRODUCT_FIELDS = 'id, title, description, price, original_price, images, category_id, seller_id, created_at, auto_delivery_enabled, completed_order_count, popularity_score'
@@ -63,8 +69,8 @@ async function toProducts(rows: Row[]): Promise<Row[]> {
       .in('product_id', ids),
     sb.from('reviews').select('product_id, rating').in('product_id', ids.map(String)),
   ])
-  const sellerName = new Map((sellers ?? []).map((s) => [s.id, s.name ?? '']))
-  const specBy = new Map((specs ?? []).map((s) => [String(s.product_id), s]))
+  const sellerName = new Map<string, string>((sellers ?? []).map((s: Row) => [String(s.id), String(s.name ?? '')] as [string, string]))
+  const specBy = new Map<string, Row>((specs ?? []).map((s: Row) => [String(s.product_id), s] as [string, Row]))
   const stats = new Map<string, { sum: number; n: number }>()
   for (const r of reviews ?? []) {
     const s = stats.get(String(r.product_id)) ?? { sum: 0, n: 0 }
@@ -201,7 +207,7 @@ async function sellers(c: Ctx) {
   if (id) sellerIds = [id]
   else {
     const { data } = await publicProducts().order('popularity_score', { ascending: false }).limit(300)
-    sellerIds = [...new Set((data ?? []).map((p) => p.seller_id))].slice(0, 30)
+    sellerIds = [...new Set((data ?? []).map((p: Row) => String(p.seller_id)))].slice(0, 30) as string[]
   }
   const [{ data: profiles }, { data: prods }, { data: revs }] = await Promise.all([
     sb.from('profiles').select('id, name, photo_url, rating, created_at').in('id', sellerIds),
@@ -252,7 +258,17 @@ async function me(c: Ctx) {
       if (error) throw error
     }
   } else if (c.method === 'DELETE') {
-    fail(501, 'use_website', 'Delete the account at https://www.bikrikoro.com/settings')
+    // Same rule as the website's account-delete: nothing may be in progress.
+    const { data: active, error: activeError } = await sb.from('orders').select('id')
+      .or(`buyer_id.eq.${token.uid},seller_id.eq.${token.uid}`)
+      .not('status', 'in', '(COMPLETED,CANCELLED,REFUNDED)').limit(1)
+    if (activeError) throw activeError
+    if (active && active.length > 0) fail(409, 'active_orders', 'Finish or cancel your running orders first')
+    const { getAuth } = await import('firebase-admin/auth')
+    await getAuth(await getFirebaseApp()).deleteUser(token.uid)
+    const { error: cleanupError } = await sb.from('profiles').delete().eq('id', token.uid)
+    if (cleanupError) console.error('Profile cleanup failed after account deletion:', cleanupError)
+    return ok(c.res, { deleted: true })
   }
   const { data } = await sb.from('profiles').select('id, name, email, phone, created_at').eq('id', token.uid).maybeSingle()
   return ok(c.res, {
@@ -292,7 +308,7 @@ async function toOrders(rows: Row[]): Promise<Row[]> {
     sb.from('profiles').select('id, name').in('id', sellerIds),
     sb.from('order_disputes').select('order_id, reason, description, status, created_at, updated_at').in('order_id', ids),
   ])
-  const sellerName = new Map((sellers ?? []).map((s) => [s.id, s.name ?? '']))
+  const sellerName = new Map<string, string>((sellers ?? []).map((s: Row) => [String(s.id), String(s.name ?? '')] as [string, string]))
   return rows.map((o) => {
     const d = (disputes ?? []).filter((x) => String(x.order_id) === String(o.id))
       .sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)))[0]
@@ -384,11 +400,12 @@ async function orders(c: Ctx) {
     result = await sb.rpc('buyer_cancel_order', { p_order_id: id, p_buyer_id: token.uid })
   } else if (sub === 'dispute' || sub === 'refund') {
     const reasonText = String(b.reason ?? '')
+    const evidence = (Array.isArray(b.evidenceUrls) ? b.evidenceUrls : []).slice(0, 4).map((u: unknown) => ownedUrl('dispute-evidence', id, u))
     const details = `${reasonText}${b.details ? `\n${b.details}` : ''}${sub === 'refund' ? '\n[Buyer asks for a refund]' : ''}`.trim()
     result = await sb.rpc('report_order_dispute', {
       p_order_id: id, p_buyer_id: token.uid,
       p_reason: sub === 'refund' && !/describ|কাজ/i.test(reasonText) ? 'NOT_RECEIVED' : disputeReason(reasonText),
-      p_description: details || 'Problem with the order', p_evidence_urls: [],
+      p_description: details || 'Problem with the order', p_evidence_urls: evidence,
     })
   } else {
     return fail(404, 'not_found', 'Unknown order action')
@@ -552,8 +569,278 @@ async function notifications(c: Ctx) {
     return {
       id: String(n.id), type: type.includes('ORDER') || orderId ? 'order' : type.includes('PROMO') || type.includes('CAMPAIGN') ? 'promo' : 'system',
       title: n.title ?? '', message: n.body ?? '', createdAt: iso(n.created_at), read: Boolean(n.is_read), orderId,
+      link: typeof n.link === 'string' ? n.link : null,
     }
   }), { nextCursor: null })
+}
+
+
+// ---------------------------------------------------------------- wishlist (the website's `favorites` table)
+
+async function wishlist(c: Ctx) {
+  const token = await uid(c.req)
+  const sb = getServiceSupabase()
+  const id = c.parts[1]
+  if (!id) {
+    const { data, error } = await sb.from('favorites').select('product_id').eq('user_id', token.uid)
+    if (error) throw error
+    return ok(c.res, (data ?? []).map((r) => String(r.product_id)))
+  }
+  if (c.method === 'PUT') {
+    const { data: exists } = await sb.from('public_products').select('id').eq('id', id).maybeSingle()
+    if (!exists) fail(404, 'not_found', 'Product not found')
+    const { error } = await sb.from('favorites').upsert({ user_id: token.uid, product_id: id }, { onConflict: 'user_id,product_id', ignoreDuplicates: true })
+    if (error) throw error
+  } else if (c.method === 'DELETE') {
+    const { error } = await sb.from('favorites').delete().eq('user_id', token.uid).eq('product_id', id)
+    if (error) throw error
+  } else fail(405, 'method_not_allowed', 'Method not allowed')
+  return ok(c.res, { ok: true })
+}
+
+// ---------------------------------------------------------------- chat: sellers (chat_threads) and support (support_cases)
+
+const SUPPORT_ID = 'support'
+
+async function openSupportCase(sb: ReturnType<typeof getServiceSupabase>, buyerUid: string) {
+  const { data } = await sb.rpc('list_my_support_cases', { p_customer_id: buyerUid })
+  const cases = (data ?? []) as Row[]
+  return cases.find((x) => x.status === 'OPEN' || x.status === 'IN_PROGRESS') ?? cases[0] ?? null
+}
+
+async function chats(c: Ctx) {
+  const token = await uid(c.req)
+  const sb = getServiceSupabase()
+  const [, id, sub] = c.parts
+
+  if (!id) {
+    if (c.method === 'POST') {
+      const b = bodyOf(c.req)
+      const sellerId = String(b.sellerId ?? '').trim()
+      if (!sellerId || sellerId === token.uid) fail(422, 'invalid_seller', 'Invalid seller')
+      const productId = typeof b.productId === 'string' && b.productId.trim() ? b.productId.trim() : null
+      const { data, error } = await sb.rpc('find_or_create_chat_thread', { p_buyer_id: token.uid, p_seller_id: sellerId, p_product_id: productId })
+      if (error) throw error
+      return ok(c.res, { id: String(data), type: 'seller', sellerId })
+    }
+    const { data, error } = await sb.rpc('list_my_chat_threads', { p_user_id: token.uid })
+    if (error) throw error
+    const mine = ((data ?? []) as Row[]).filter((t) => String(t.buyer_id) === token.uid)
+    const { data: sellers } = await sb.from('profiles').select('id, name').in('id', mine.map((t) => t.seller_id))
+    const name = new Map((sellers ?? []).map((p) => [p.id, p.name ?? '']))
+    const list: Row[] = mine.map((t) => ({
+      id: String(t.id), type: 'seller', sellerId: t.seller_id, title: name.get(t.seller_id) ?? '',
+      unread: Number(t.buyer_unread_count ?? 0), lastMessage: t.last_message ?? '', lastMessageAt: iso(t.last_message_at),
+    }))
+    let supportUnread = 0
+    try { supportUnread = Number((await sb.rpc('count_my_support_unread', { p_customer_id: token.uid })).data ?? 0) } catch { /* optional */ }
+    list.push({ id: SUPPORT_ID, type: 'support', sellerId: null, title: 'Bikrikoro Support', unread: supportUnread, lastMessage: '', lastMessageAt: null })
+    return ok(c.res, list)
+  }
+
+  if (sub !== 'messages') fail(404, 'not_found', 'Unknown chat route')
+
+  // ---- support conversation (id "support"): the buyer's latest support case
+  if (id === SUPPORT_ID) {
+    if (c.method === 'POST') {
+      const b = bodyOf(c.req)
+      const text = String(b.text ?? '').trim().slice(0, 5000)
+      if (!text && !(Array.isArray(b.attachments) && b.attachments.length)) fail(422, 'empty_message', 'Message required')
+      const orderId = typeof b.orderId === 'string' && /^[0-9a-f-]{36}$/i.test(b.orderId) ? b.orderId : null
+      const attachments = (Array.isArray(b.attachments) ? b.attachments : []).slice(0, 5).map((a: Row) => ({
+        name: String(a.name ?? 'file').slice(0, 120), url: ownedUrl('support-attachments', token.uid, a.url),
+        type: String(a.type ?? 'application/octet-stream').slice(0, 80), size: Math.max(0, Math.round(Number(a.size) || 0)),
+      }))
+      const open = await openSupportCase(sb, token.uid)
+      if (open && (open.status === 'OPEN' || open.status === 'IN_PROGRESS')) {
+        const { error } = await sb.rpc('send_my_support_case_message', { p_customer_id: token.uid, p_case_id: open.id, p_text: text || 'Attachment', p_attachments: attachments })
+        if (error) throw error
+      } else {
+        const { error } = await sb.rpc('create_my_support_case', {
+          p_customer_id: token.uid, p_category: orderId ? 'ORDER_PRODUCT' : 'OTHER',
+          p_subject: (text || 'Attachment').slice(0, 60), p_order_id: orderId, p_initial_message: text || 'Attachment', p_attachments: attachments,
+        })
+        if (error) throw error
+      }
+      return ok(c.res, { ok: true })
+    }
+    const latest = await openSupportCase(sb, token.uid)
+    if (!latest) return ok(c.res, [])
+    const { data, error } = await sb.rpc('list_my_support_case_messages', { p_customer_id: token.uid, p_case_id: latest.id })
+    if (error) throw error
+    try { await sb.rpc('mark_my_support_case_read', { p_customer_id: token.uid, p_case_id: latest.id }) } catch { /* best effort */ }
+    return ok(c.res, ((data ?? []) as Row[]).map((m) => ({ id: String(m.id), fromMe: String(m.sender_id) === token.uid, text: m.text ?? '', createdAt: iso(m.created_at), attachments: Array.isArray(m.attachments) ? m.attachments.slice(0, 5) : [] })))
+  }
+
+  // ---- seller conversation (id = chat_threads.id), only for the buyer side
+  const { data: thread, error: threadError } = await sb.rpc('get_my_chat_thread', { p_user_id: token.uid, p_thread_id: id })
+  if (threadError || !thread || String((thread as Row).buyer_id) !== token.uid) fail(404, 'not_found', 'Chat not found')
+
+  if (c.method === 'POST') {
+    const text = String(bodyOf(c.req).text ?? '').trim()
+    if (!text || text.length > 5000) fail(422, 'invalid_message', 'Message must be 1-5000 characters')
+    const { data, error } = await sb.rpc('send_chat_message', { p_sender_id: token.uid, p_thread_id: id, p_text: text })
+    if (error) throw error
+    return ok(c.res, { id: String(data) })
+  }
+  const { data, error } = await sb.rpc('list_my_chat_messages', { p_user_id: token.uid, p_thread_id: id })
+  if (error) throw error
+  try { await sb.rpc('mark_my_chat_thread_read', { p_user_id: token.uid, p_thread_id: id }) } catch { /* best effort */ }
+  return ok(c.res, ((data ?? []) as Row[]).map((m) => ({ id: String(m.id), fromMe: String(m.sender_id) === token.uid, text: m.text ?? '', createdAt: iso(m.created_at) })))
+}
+
+/** POST /support/reports: "Report a problem" in the app becomes a support case in the website's support center. */
+async function supportReports(c: Ctx) {
+  const token = await uid(c.req)
+  if (c.method !== 'POST') fail(405, 'method_not_allowed', 'Method not allowed')
+  const b = bodyOf(c.req)
+  const message = String(b.message ?? '').trim().slice(0, 5000)
+  if (message.length < 5) fail(422, 'message_too_short', 'Please describe the problem')
+  const category = String(b.category ?? '').toLowerCase()
+  const mapped = category.includes('pay') ? 'PAYMENT' : category.includes('account') || category.includes('login') ? 'ACCOUNT_SECURITY' : category.includes('order') ? 'ORDER_PRODUCT' : 'REPORT_COMPLAINT'
+  const { error } = await getServiceSupabase().rpc('create_my_support_case', {
+    p_customer_id: token.uid, p_category: mapped, p_subject: (String(b.category ?? 'Problem') || 'Problem').slice(0, 60),
+    p_order_id: null, p_initial_message: message, p_attachments: [],
+  })
+  if (error) throw error
+  return ok(c.res, { ok: true })
+}
+
+
+// ---------------------------------------------------------------- uploads (signed, so the phone never holds a storage key)
+
+const UPLOAD_BUCKETS: Record<string, { bucket: string; ext: string[]; max: number }> = {
+  dispute: { bucket: 'dispute-evidence', ext: ['jpg', 'jpeg', 'png', 'webp'], max: 10 * 1024 * 1024 },
+  support: { bucket: 'support-attachments', ext: ['jpg', 'jpeg', 'png', 'webp', 'gif', 'pdf', 'txt', 'zip', 'doc', 'docx'], max: 10 * 1024 * 1024 },
+}
+
+function publicBase(bucket: string) {
+  const url = getServiceSupabase().storage.from(bucket).getPublicUrl('x').data.publicUrl as string
+  return url.slice(0, -1) // ".../object/public/<bucket>/"
+}
+
+/** A URL the app sends back must point into the bucket, inside the caller's own folder. */
+function ownedUrl(bucket: string, folder: string, url: unknown): string {
+  const value = String(url ?? '')
+  if (!value.startsWith(`${publicBase(bucket)}${folder}/`) || value.length > 600) fail(422, 'invalid_attachment', 'Invalid attachment')
+  return value
+}
+
+async function uploads(c: Ctx) {
+  if (c.method !== 'POST' || c.parts[1] !== 'sign') fail(404, 'not_found', 'Unknown upload route')
+  const token = await uid(c.req)
+  const b = bodyOf(c.req)
+  const kind = UPLOAD_BUCKETS[String(b.kind ?? '')]
+  if (!kind) fail(422, 'invalid_kind', 'Invalid upload kind')
+  const ext = String(b.fileName ?? '').split('.').pop()?.toLowerCase() ?? ''
+  if (!kind.ext.includes(ext)) fail(422, 'invalid_file_type', 'This file type is not allowed')
+  if (Number(b.size) > kind.max) fail(422, 'file_too_large', 'File is too large (10 MB max)')
+  let folder = token.uid
+  if (b.kind === 'dispute') {
+    const orderId = String(b.orderId ?? '')
+    await loadOwnOrder(token.uid, orderId) // 404 unless this is the buyer's own order
+    folder = orderId
+  }
+  const path = `${folder}/${crypto.randomUUID()}.${ext}`
+  const { data, error } = await getServiceSupabase().storage.from(kind.bucket).createSignedUploadUrl(path)
+  if (error || !data) throw error ?? new Error('Signed upload failed')
+  return ok(c.res, { uploadUrl: data.signedUrl, publicUrl: `${publicBase(kind.bucket)}${path}`, path })
+}
+
+// ---------------------------------------------------------------- follow sellers and product alerts
+
+async function follows(c: Ctx, sellerId: string) {
+  const token = await uid(c.req)
+  const sb = getServiceSupabase()
+  if (c.method === 'POST') {
+    if (sellerId === token.uid) fail(422, 'own_shop', 'You cannot follow your own shop')
+    const { data, error } = await sb.rpc('toggle_seller_follow', { p_user_id: token.uid, p_seller_id: sellerId })
+    if (error) throw error
+    return ok(c.res, { following: Boolean(data) })
+  }
+  const { data } = await sb.from('seller_follows').select('seller_id').eq('user_id', token.uid).eq('seller_id', sellerId).maybeSingle()
+  return ok(c.res, { following: Boolean(data) })
+}
+
+async function alerts(c: Ctx, productId: string) {
+  const token = await uid(c.req)
+  const sb = getServiceSupabase()
+  if (c.method === 'POST') {
+    const type = String(bodyOf(c.req).type ?? '')
+    if (type !== 'PRICE_DROP' && type !== 'BACK_IN_STOCK') fail(422, 'invalid_type', 'Invalid alert type')
+    const { data, error } = await sb.rpc('toggle_product_alert', { p_user_id: token.uid, p_product_id: productId, p_alert_type: type })
+    if (error) throw error
+    return ok(c.res, { type, enabled: Boolean(data) })
+  }
+  const { data } = await sb.from('product_alerts').select('alert_type').eq('user_id', token.uid).eq('product_id', productId)
+  const on = new Set((data ?? []).map((r: Row) => String(r.alert_type)))
+  return ok(c.res, { priceDrop: on.has('PRICE_DROP'), backInStock: on.has('BACK_IN_STOCK') })
+}
+
+// ---------------------------------------------------------------- campaigns (the website's promo banners)
+
+async function campaigns(c: Ctx) {
+  const sb = getServiceSupabase()
+  const { data: banners } = await sb.from('promo_banners').select('id, image_url, target_category_id, target_product_id, sort_order').order('sort_order')
+  const catIds = [...new Set((banners ?? []).map((x: Row) => x.target_category_id).filter(Boolean))]
+  const { data: cats } = catIds.length ? await sb.from('categories').select('id, name').in('id', catIds) : { data: [] as Row[] }
+  const catName = new Map<string, string>((cats ?? []).map((x: Row) => [String(x.id), String(x.name)] as [string, string]))
+  const list = (banners ?? []).map((x: Row) => ({
+    id: String(x.id),
+    title: x.target_category_id ? (catName.get(String(x.target_category_id)) ?? 'Special offer') : 'Special offer',
+    subtitle: '', color: null, endsAt: null,
+    categoryIds: x.target_category_id ? [String(x.target_category_id)] : [],
+    imageUrl: x.image_url,
+    productId: x.target_product_id ?? null,
+  }))
+  c.res.setHeader('Cache-Control', 'public, max-age=300')
+  if (c.parts[1] && c.parts[2] === 'products') {
+    const banner = list.find((x) => x.id === c.parts[1])
+    if (!banner) fail(404, 'not_found', 'Campaign not found')
+    let query = publicProducts()
+    if (banner!.productId) query = query.eq('id', banner!.productId)
+    else if (banner!.categoryIds.length) query = query.in('category_id', banner!.categoryIds)
+    const { data: items } = await query.order('popularity_score', { ascending: false }).limit(50)
+    return ok(c.res, await toProducts(items ?? []))
+  }
+  if (c.parts[1]) {
+    const one = list.find((x) => x.id === c.parts[1])
+    if (!one) fail(404, 'not_found', 'Campaign not found')
+    return ok(c.res, one)
+  }
+  return ok(c.res, list)
+}
+
+
+// ---------------------------------------------------------------- generic gateway: new app features without a website deploy
+
+/**
+ * POST /rpc/{function}: calls a website Postgres function that is listed in `mobile_rpc_allowlist`.
+ * The signed-in user's id is always injected into the function's `user_param`; the app cannot send another one.
+ * Only parameters named in `allowed_params` are passed on. See supabase/migrations/137_mobile_rpc_gateway.sql.
+ */
+async function rpcGateway(c: Ctx) {
+  if (c.method !== 'POST') fail(405, 'method_not_allowed', 'Method not allowed')
+  const token = await uid(c.req)
+  const name = String(c.parts[1] ?? '')
+  if (!/^[a-z_][a-z0-9_]{2,63}$/.test(name)) fail(404, 'not_found', 'Unknown action')
+  const sb = getServiceSupabase()
+  const { data: rule, error: ruleError } = await sb.from('mobile_rpc_allowlist')
+    .select('user_param, allowed_params, enabled').eq('function_name', name).maybeSingle()
+  if (ruleError) throw ruleError
+  if (!rule || !rule.enabled) fail(403, 'not_allowed', 'This action is not enabled')
+
+  const input = bodyOf(c.req)
+  const args: Row = {}
+  for (const key of (rule!.allowed_params ?? []) as string[]) {
+    if (Object.prototype.hasOwnProperty.call(input, key)) args[key] = input[key]
+  }
+  if (rule!.user_param) args[rule!.user_param as string] = token.uid // always the caller, never from the app
+
+  const { data, error } = await sb.rpc(name, args)
+  if (error) fail(400, 'rpc_failed', String(error.message ?? 'Action failed').slice(0, 200))
+  if (JSON.stringify(data ?? null).length > 1_000_000) fail(413, 'too_large', 'Result too large')
+  return ok(c.res, data ?? null)
 }
 
 // ---------------------------------------------------------------- router
@@ -568,10 +855,15 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       case 'categories': return await categories(c)
       case 'products':
         if (parts[2] === 'reviews' && c.method === 'POST') return await submitReview(c, parts[1])
+        if (parts[2] === 'alerts') return await alerts(c, parts[1])
         return await products(c)
-      case 'sellers': return await sellers(c)
+      case 'sellers':
+        if (parts[2] === 'follow') return await follows(c, parts[1])
+        return await sellers(c)
       case 'search': return await search(c)
-      case 'campaigns': return ok(res, c.parts[1] ? null : [])
+      case 'campaigns': return await campaigns(c)
+      case 'uploads': return await uploads(c)
+      case 'rpc': return await rpcGateway(c)
       case 'me': return await me(c)
       case 'auth': if (parts[1] === 'revoke-sessions') return await revokeSessions(c); break
       case 'orders': return await orders(c)
@@ -581,6 +873,9 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       case 'refund-account': return await refundAccount(c)
       case 'devices': return await devices(c)
       case 'notifications': return await notifications(c)
+      case 'wishlist': return await wishlist(c)
+      case 'chats': return await chats(c)
+      case 'support': if (parts[1] === 'reports') return await supportReports(c); break
     }
     return res.status(404).json({ error: { code: 'not_found', message: 'Unknown API route' } })
   } catch (error) {
