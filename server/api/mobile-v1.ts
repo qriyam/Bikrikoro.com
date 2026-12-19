@@ -28,6 +28,8 @@ class HttpError extends Error {
 
 const PRODUCT_FIELDS = 'id, title, description, price, original_price, images, category_id, seller_id, created_at, auto_delivery_enabled, completed_order_count, popularity_score'
 const MOBILE_RETURN_URL = 'bikrikoro://payment/callback'
+/** Shown at /api/v1/health and in the X-Mobile-Api header, so the app and the owner can tell which code is live. */
+const API_VERSION = '2026-12-20-c'
 
 // ---------------------------------------------------------------- helpers
 
@@ -56,10 +58,53 @@ function firstImage(images: unknown): string | null {
   return null
 }
 
+
+// ---------------------------------------------------------------- category tree (the website's digital_category_templates)
+
+type Tree = { top: Row[]; parentOf: Map<string, string>; childrenOf: Map<string, string[]> }
+let treeCache: { at: number; tree: Tree } | null = null
+
+/**
+ * The website shows only the categories listed (and active) in `digital_category_templates`, with
+ * `parent_category_id` making sub-categories. Old seed categories in `categories` are therefore not shown.
+ * Cached for 5 minutes per server instance.
+ */
+async function categoryTree(): Promise<Tree> {
+  if (treeCache && Date.now() - treeCache.at < 5 * 60_000) return treeCache.tree
+  const sb = getServiceSupabase()
+  const [{ data: templates }, { data: cats }] = await Promise.all([
+    sb.from('digital_category_templates').select('category_id, name_en, parent_category_id, sort_order').eq('is_active', true).order('sort_order'),
+    sb.from('categories').select('id, name, icon_url, sort_order').order('sort_order'),
+  ])
+  const nameBn = new Map<string, Row>((cats ?? []).map((x: Row) => [String(x.id), x] as [string, Row]))
+  let rows: Row[] = (templates ?? []).map((t: Row) => ({ id: String(t.category_id), en: t.name_en, parent: t.parent_category_id ? String(t.parent_category_id) : null }))
+  if (!rows.length) rows = (cats ?? []).map((x: Row) => ({ id: String(x.id), en: '', parent: null })) // no templates yet: show every category
+  const parentOf = new Map<string, string>()
+  const childrenOf = new Map<string, string[]>()
+  for (const r of rows) {
+    if (r.parent && rows.some((x) => x.id === r.parent)) {
+      parentOf.set(r.id, r.parent)
+      childrenOf.set(r.parent, [...(childrenOf.get(r.parent) ?? []), r.id])
+    }
+  }
+  const dto = (r: Row) => {
+    const c = nameBn.get(r.id)
+    return { id: r.id, name: String(r.en || c?.name || r.id), nameBn: String(c?.name ?? r.en ?? r.id), imageUrl: c?.icon_url ?? null }
+  }
+  const top = rows.filter((r) => !parentOf.has(r.id)).map((r) => ({
+    ...dto(r),
+    subcategories: (childrenOf.get(r.id) ?? []).map((id) => { const d = dto(rows.find((x) => x.id === id)!); return { id: d.id, name: d.name, nameBn: d.nameBn } }),
+  }))
+  const tree = { top, parentOf, childrenOf }
+  treeCache = { at: Date.now(), tree }
+  return tree
+}
+
 /** Adds seller names, ratings, stock and delivery data to public product rows, in batches. */
 async function toProducts(rows: Row[]): Promise<Row[]> {
   if (!rows.length) return []
   const sb = getServiceSupabase()
+  const tree = await categoryTree()
   const ids = rows.map((r) => r.id)
   const sellerIds = [...new Set(rows.map((r) => r.seller_id).filter(Boolean))]
   const [{ data: sellers }, { data: specs }, { data: reviews }] = await Promise.all([
@@ -96,8 +141,8 @@ async function toProducts(rows: Row[]): Promise<Row[]> {
       originalPrice: original && original > price ? original : null,
       imageUrl: firstImage(p.images),
       images,
-      categoryId: p.category_id ?? '',
-      subcategoryId: '',
+      categoryId: tree.parentOf.get(String(p.category_id)) ?? p.category_id ?? '',
+      subcategoryId: tree.parentOf.has(String(p.category_id)) ? String(p.category_id) : '',
       sellerId: p.seller_id ?? '',
       sellerName: sellerName.get(p.seller_id) ?? '',
       rating: st ? Math.round((st.sum / st.n) * 10) / 10 : 0,
@@ -123,16 +168,14 @@ function publicProducts() {
 // ---------------------------------------------------------------- catalog (public)
 
 async function categories(c: Ctx) {
-  const { data, error } = await getServiceSupabase().from('categories').select('id, name, icon_url, sort_order').order('sort_order')
-  if (error) throw error
-  const list = (data ?? []).map((r) => ({ id: r.id, name: r.name, imageUrl: r.icon_url, subcategories: [] }))
+  const { top } = await categoryTree()
+  c.res.setHeader('Cache-Control', 'public, max-age=300')
   if (c.parts[1]) {
-    const one = list.find((x) => x.id === c.parts[1])
+    const one = top.find((x) => x.id === c.parts[1])
     if (!one) fail(404, 'not_found', 'Category not found')
     return ok(c.res, one)
   }
-  c.res.setHeader('Cache-Control', 'public, max-age=300')
-  return ok(c.res, list)
+  return ok(c.res, top)
 }
 
 async function products(c: Ctx) {
@@ -151,14 +194,18 @@ async function products(c: Ctx) {
     return ok(c.res, (await toProducts([data!]))[0])
   }
 
-  const limit = Math.min(Math.max(Number(q(c.req, 'limit')) || 50, 1), 100)
+  const limit = Math.min(Math.max(Number(q(c.req, 'limit')) || 60, 1), 200)
+  const offset = Math.max(Number(q(c.req, 'offset')) || 0, 0)
   let query = publicProducts()
   const ids = q(c.req, 'ids')
   if (ids) query = query.in('id', ids.split(',').map((x) => x.trim()).filter(Boolean).slice(0, 100))
   const search = q(c.req, 'search').slice(0, 80).replace(/[%_,()]/g, '')
   if (search) query = query.ilike('title', `%${search}%`)
   const category = q(c.req, 'category')
-  if (category) query = query.eq('category_id', category)
+  if (category) {
+    const { childrenOf } = await categoryTree()
+    query = query.in('category_id', [category, ...(childrenOf.get(category) ?? [])])
+  }
   const sellers = q(c.req, 'sellers')
   if (sellers) query = query.in('seller_id', sellers.split(',').slice(0, 20))
   if (q(c.req, 'minPrice')) query = query.gte('price', Number(q(c.req, 'minPrice')))
@@ -167,17 +214,26 @@ async function products(c: Ctx) {
   if (q(c.req, 'delivery') === 'seller') query = query.eq('auto_delivery_enabled', false)
 
   const collection = q(c.req, 'collection')
-  const sort = q(c.req, 'sort') || (collection === 'new_arrivals' ? 'newest' : collection ? 'best_selling' : 'relevance')
+  // Each home section orders differently, so they do not all show the same products.
+  const collectionSort: Record<string, string> = {
+    featured: 'relevance', trending: 'trending', best_selling: 'best_selling', recommended: 'recommended', new_arrivals: 'newest', special_offers: 'relevance',
+  }
+  // The app always sends sort=relevance; that must not hide a section's own ordering.
+  const requestedSort = q(c.req, 'sort')
+  const sort = requestedSort && requestedSort !== 'relevance' ? requestedSort : collectionSort[collection] || 'relevance'
   if (sort === 'price_low_high') query = query.order('price', { ascending: true })
   else if (sort === 'price_high_low') query = query.order('price', { ascending: false })
   else if (sort === 'newest') query = query.order('created_at', { ascending: false })
-  else if (sort === 'best_selling') query = query.order('completed_order_count', { ascending: false })
+  else if (sort === 'best_selling') query = query.order('completed_order_count', { ascending: false }).order('popularity_score', { ascending: false })
+  else if (sort === 'trending') query = query.order('popularity_score', { ascending: false }).order('created_at', { ascending: false })
+  else if (sort === 'recommended') query = query.order('created_at', { ascending: false }).order('completed_order_count', { ascending: false })
   else query = query.order('popularity_score', { ascending: false })
 
-  const { data, error } = await query.limit(collection === 'special_offers' ? 200 : limit)
+  const wide = collection === 'special_offers'
+  const { data, error } = wide ? await query.limit(300) : await query.range(offset, offset + limit - 1)
   if (error) throw error
   let list = await toProducts(data ?? [])
-  if (collection === 'special_offers') list = list.filter((p) => p.originalPrice).slice(0, limit)
+  if (collection === 'special_offers') list = list.filter((p) => p.originalPrice).slice(offset, offset + limit)
   const minRating = Number(q(c.req, 'minRating'))
   if (minRating) list = list.filter((p) => p.rating >= minRating)
   if (sort === 'rating') list.sort((a, b) => b.rating - a.rating)
@@ -330,7 +386,7 @@ async function toOrders(rows: Row[]): Promise<Row[]> {
       autoConfirmed: false,
       replacements: 0,
       cancelledAt: o.status === 'CANCELLED' ? iso(o.updated_at) : null,
-      items: [{ productId: String(o.product_id), title: o.product_title ?? '', unitPrice: total, quantity: Number(o.quantity ?? 1) }],
+      items: [{ productId: String(o.product_id), title: o.product_title ?? '', unitPrice: total, quantity: Number(o.quantity ?? 1), imageUrl: firstImage(o.product_image) }],
       dispute: d ? {
         reason: d.reason, details: d.description ?? '', openedAt: iso(d.created_at),
         status: dStatus.startsWith('RESOLVED') ? 'resolved' : dStatus === 'UNDER_REVIEW' ? 'under_review' : 'open',
@@ -447,7 +503,10 @@ async function checkout(c: Ctx) {
   const created = coupon
     ? await sb.rpc('create_order_pending_payment_with_coupon', { p_product_id: items[0].productId, p_buyer_id: token.uid, p_delivery_address: null, p_delivery_email: email, p_coupon_code: coupon })
     : await sb.rpc('create_order_pending_payment', { p_product_id: items[0].productId, p_buyer_id: token.uid, p_delivery_address: null, p_delivery_email: email })
-  if (created.error) fail(409, 'price_changed', String(created.error.message ?? 'Product unavailable'))
+  if (created.error) {
+    const why = String(created.error.message ?? 'Product unavailable')
+    fail(409, /price|stock|sold|unavailable/i.test(why) ? 'price_changed' : 'order_rejected', why.slice(0, 200))
+  }
   const orderId = typeof created.data === 'string' ? created.data : ''
   if (!orderId) fail(500, 'order_failed', 'Order could not be created')
 
@@ -456,7 +515,7 @@ async function checkout(c: Ctx) {
   )
   if (chargeError || !charge?.payment_url) {
     try { await sb.rpc('buyer_cancel_pending_order', { p_order_id: orderId, p_buyer_id: token.uid }) } catch { /* best effort */ }
-    fail(502, 'gateway_unavailable', 'Payment could not be started')
+    fail(502, 'gateway_unavailable', String(chargeError?.message ?? charge?.error ?? 'Payment could not be started').slice(0, 200))
   }
   const { data: order } = await sb.from('orders').select('price, escrow_fee').eq('id', orderId).maybeSingle()
   const total = money(order?.price) + money(order?.escrow_fee)
@@ -850,8 +909,10 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   const parts = path.split('/').filter(Boolean).map((p) => decodeURIComponent(p))
   const c: Ctx = { req, res, parts, method: (req.method ?? 'GET').toUpperCase() }
   res.setHeader('Cache-Control', 'no-store')
+  res.setHeader('X-Mobile-Api', API_VERSION)
   try {
     switch (parts[0]) {
+      case 'health': return ok(res, { version: API_VERSION, time: new Date().toISOString() })
       case 'categories': return await categories(c)
       case 'products':
         if (parts[2] === 'reviews' && c.method === 'POST') return await submitReview(c, parts[1])
